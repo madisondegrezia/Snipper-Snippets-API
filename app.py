@@ -1,18 +1,18 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query
 from pydantic import BaseModel
 from typing import List, Optional
 import json
 import os
 import bcrypt
+from datetime import datetime, timezone, timedelta
+import jwt
 from cryptography.fernet import Fernet
-from dotenv import load_dotenv
+from auth import basic_auth, UserAuth, jwt_auth
+from config import ENCRYPTION_KEY, TOKEN_SECRET, ALGORITHM, ACCESS_TOKEN_EXPIRES_HOURS
 
-load_dotenv()
-
-key = os.getenv("FERNET_KEY").encode()  # convert string back to bytes
 
 # fernet instance
-fernet = Fernet(key)
+fernet = Fernet(ENCRYPTION_KEY)
 
 DATA_FILE = "seedData.json"
 
@@ -42,12 +42,6 @@ class User(BaseModel):
     email: str
     password: str
 
-# pydantic model for User when creating a new user or logging an existing user in
-
-
-class UserAuth(BaseModel):
-    email: str
-    password: str
 
 # Function to load data from the JSON file
 
@@ -71,7 +65,7 @@ def save_data(data):
 
 
 @app.get("/snippets", response_model=List[Snippet])
-def get_snippets(language: Optional[str] = Query(None)):
+def get_snippets(language: Optional[str] = Query(None), user=Depends(jwt_auth)):
     data = load_data()
     snippets = data.get("snippets", [])
     if language:
@@ -86,7 +80,7 @@ def get_snippets(language: Optional[str] = Query(None)):
 
 
 @app.get("/snippets/{snippet_id}", response_model=Snippet)
-def get_snippet(snippet_id: int):
+def get_snippet(snippet_id: int, user=Depends(jwt_auth)):
     data = load_data()
     snippets = data.get("snippets", [])
 
@@ -103,7 +97,7 @@ def get_snippet(snippet_id: int):
 
 
 @app.post("/snippets", response_model=Snippet, status_code=201)
-def create_snippet(snippet: SnippetCreate):
+def create_snippet(snippet: SnippetCreate, user=Depends(jwt_auth)):
     data = load_data()
     snippets = data.setdefault("snippets", [])
 
@@ -153,7 +147,7 @@ def create_user(user: UserAuth):
 
 
 @app.post("/user/login")
-def login_user(user: UserAuth):
+def login_user(user: UserAuth = Depends(basic_auth)):
     data = load_data()
     users = data.get("users", [])
 
@@ -163,8 +157,13 @@ def login_user(user: UserAuth):
     if not found_user or not bcrypt.checkpw(user.password.encode(), found_user["password"].encode()):
         raise HTTPException(status_code=401, detail="Invalid credentials.")
 
-    # login was successful
-    return {
-        "message": "Login successful",
-        "user": found_user["email"]
+    # generate token with expiration
+    payload = {
+        "email": user.email,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=ACCESS_TOKEN_EXPIRES_HOURS)
     }
+
+    token = jwt.encode(payload, TOKEN_SECRET, algorithm=ALGORITHM)
+
+    # login was successful
+    return {"access_token": token, "token_type": "bearer"}
