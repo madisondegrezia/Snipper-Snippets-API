@@ -1,14 +1,14 @@
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse, HTMLResponse
 from pydantic import BaseModel
 from typing import List, Optional
 import json
 import os
-import bcrypt
-from datetime import datetime, timezone, timedelta
-import jwt
 from cryptography.fernet import Fernet
-from auth import basic_auth, UserAuth, jwt_auth
-from config import ENCRYPTION_KEY, TOKEN_SECRET, ALGORITHM, ACCESS_TOKEN_EXPIRES_HOURS
+from config import ENCRYPTION_KEY
+from authlib.integrations.starlette_client import OAuth
+from starlette.middleware.sessions import SessionMiddleware
+from urllib.parse import urlencode
 
 
 # fernet instance
@@ -18,6 +18,16 @@ DATA_FILE = "seedData.json"
 
 # FastApi instance
 app = FastAPI()
+app.add_middleware(SessionMiddleware, secret_key=os.environ["AUTH0_SECRET"])
+
+oauth = OAuth()
+oauth.register(
+    name="auth0",
+    client_id=os.environ["AUTH0_CLIENT_ID"],
+    client_secret=os.environ["AUTH0_CLIENT_SECRET"],
+    client_kwargs={"scope": "openid profile email"},
+    server_metadata_url=f"https://{os.environ['AUTH0_DOMAIN']}/.well-known/openid-configuration"
+)
 
 # pydantic model for Snippet
 
@@ -61,11 +71,20 @@ def save_data(data):
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4)
 
+# verifies if user is logged in
+
+
+def verify_session(request: Request):
+    user = request.session.get("user")
+    if not user:
+        raise HTTPException(status_code=401)
+    return user
+
 # GET all snippets or by specific language parameter if passed in
 
 
 @app.get("/snippets", response_model=List[Snippet])
-def get_snippets(language: Optional[str] = Query(None), user=Depends(jwt_auth)):
+def get_snippets(language: Optional[str] = Query(None), user=Depends(verify_session)):
     data = load_data()
     snippets = data.get("snippets", [])
     if language:
@@ -80,7 +99,7 @@ def get_snippets(language: Optional[str] = Query(None), user=Depends(jwt_auth)):
 
 
 @app.get("/snippets/{snippet_id}", response_model=Snippet)
-def get_snippet(snippet_id: int, user=Depends(jwt_auth)):
+def get_snippet(snippet_id: int, user=Depends(verify_session)):
     data = load_data()
     snippets = data.get("snippets", [])
 
@@ -97,7 +116,7 @@ def get_snippet(snippet_id: int, user=Depends(jwt_auth)):
 
 
 @app.post("/snippets", response_model=Snippet, status_code=201)
-def create_snippet(snippet: SnippetCreate, user=Depends(jwt_auth)):
+def create_snippet(snippet: SnippetCreate, user=Depends(verify_session)):
     data = load_data()
     snippets = data.setdefault("snippets", [])
 
@@ -115,55 +134,41 @@ def create_snippet(snippet: SnippetCreate, user=Depends(jwt_auth)):
     save_data(data)
     return new_snippet
 
-
-# POST new user
-@app.post("/user", status_code=201)
-def create_user(user: UserAuth):
-    data = load_data()
-    users = data.setdefault("users", [])
-
-    # get new user id
-    user_id = max([u['id'] for u in users], default=0) + 1
-
-    # generate salt
-    salt = bcrypt.gensalt()
-
-    # hash the password
-    hashed_password = bcrypt.hashpw(user.password.encode(), salt)
-
-    # create new user instance
-    new_user = User(
-        id=user_id,
-        email=user.email,
-        password=hashed_password.decode()
-    )
-
-    # append new user and save to json file
-    users.append(new_user.model_dump())
-    save_data(data)
-    return {"message": "New user successfully created!", "user": new_user.email}
-
-# Login user
+# *** routes using Auth0 ***
 
 
-@app.post("/user/login")
-def login_user(user: UserAuth = Depends(basic_auth)):
-    data = load_data()
-    users = data.get("users", [])
+@app.get("/")
+async def home(request: Request):
+    user = request.session.get("user")
+    if user:
+        return HTMLResponse(f"<h1>Welcome {user['userinfo']['name']}!</h1><a href='/logout'>Logout</a>")
+    return HTMLResponse("<h1>Welcome Guest!</h1><a href='/login'>Login</a>")
 
-    found_user = next((u for u in users if u["email"] == user.email), None)
+# route to login using OAuth
 
-    # first checks if user exists and then compares passwords
-    if not found_user or not bcrypt.checkpw(user.password.encode(), found_user["password"].encode()):
-        raise HTTPException(status_code=401, detail="Invalid credentials.")
 
-    # generate token with expiration
-    payload = {
-        "email": user.email,
-        "exp": datetime.now(timezone.utc) + timedelta(hours=ACCESS_TOKEN_EXPIRES_HOURS)
+@app.get("/login")
+async def login(request: Request):
+    redirect_uri = request.url_for("callback")
+    return await oauth.auth0.authorize_redirect(request, redirect_uri)
+
+
+@app.get("/callback")
+async def callback(request: Request):
+    token = await oauth.auth0.authorize_access_token(request)
+    id_token = token.get("id_token")
+    if not id_token:
+        return HTMLResponse("<h1>Error: no ID token received</h1>", status_code=400)
+    request.session["user"] = token
+    return RedirectResponse(url="/")
+
+
+@app.get("/logout")
+async def logout(request: Request):
+    request.session.clear()
+    params = {
+        "returnTo": "http://127.0.0.1:8000",
+        "client_id": os.environ["AUTH0_CLIENT_ID"]
     }
-
-    token = jwt.encode(payload, TOKEN_SECRET, algorithm=ALGORITHM)
-
-    # login was successful
-    return {"access_token": token, "token_type": "bearer"}
+    logout_url = f"https://{os.environ['AUTH0_DOMAIN']}/v2/logout?{urlencode(params)}"
+    return RedirectResponse(logout_url)
